@@ -45,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stretch (January to September against January to September), and a note above the charts says how
   far the current period is counted.
 
+### Fixed
+
+- **A CalDAV sync now says what it switched off or could not read.** A run that switched a calendar off (the server no
+  longer lists it, or it does not accept events) or could not read one used to write that only to the server log, while
+  the settings showed "last synced" and the status looked healthy: a calendar that silently stopped importing looked
+  like a working one. The report now appears on the account card in Settings > Calendar sync and as `lastError` /
+  `lastErrorAt` per account in `GET /calendar/caldav/status`, stays until a run that reads calendars finishes clean,
+  and goes with the account.
+
 ## [2.96.0] - 2026-11-26
 
 ### Foundation

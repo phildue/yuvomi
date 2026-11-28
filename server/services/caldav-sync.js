@@ -5,6 +5,7 @@
  */
 
 import { createLogger } from '../logger.js';
+import { recordSyncOutcome, readSyncOutcome } from './sync-outcome.js';
 const log = createLogger('CalDAV');
 
 import * as db from '../db.js';
@@ -539,6 +540,8 @@ function listAccounts() {
     // Für die Rückfrage vor dem Löschen des Kontos (#732) - dieselbe Zahl, die
     // der Nutzer danach vermissen würde.
     eventCount: countAccountEvents(acc.id),
+    // Was der letzte Lauf abgeschaltet oder nicht gelesen hat (null: sauber).
+    ...readSyncOutcome(db.get(), `caldav_${acc.id}`),
   }));
 }
 
@@ -754,6 +757,8 @@ function deleteAccount(accountId, { deleteEvents = false } = {}) {
     // Die Frist der Farb-Heilung (#1270) haengt an keinem Fremdschluessel.
     db.get().prepare('DELETE FROM sync_config WHERE key IN (?, ?)')
       .run(legacyColorHealKey(accountId), legacyColorSnapshotKey(accountId));
+    // Ebenso der Bericht des letzten Laufs.
+    recordSyncOutcome(db.get(), `caldav_${accountId}`, null);
     return { detached: rows, removed: cleared };
   });
 
@@ -1350,6 +1355,13 @@ async function runSync({ createClient } = {}) {
   const createdBy = ownerRow ? ownerRow.id : 1;
 
   for (const account of accounts) {
+    // Was dieser Lauf an diesem Konto abgeschaltet oder nicht gelesen hat: bisher
+    // nur im Serverlog, fuer den Haushalt sah der Status gesund aus (siehe unten,
+    // `recordSyncOutcome`). `attempted`: nur ein Lauf, der Kalender wirklich lesen
+    // wollte, darf eine stehende Meldung loeschen oder ersetzen.
+    /** @type {string[]} */
+    const problems = [];
+    let attempted = false;
     try {
       log.debug(`Syncing CalDAV account ${account.id} ("${account.name}")...`);
 
@@ -1376,6 +1388,7 @@ async function runSync({ createClient } = {}) {
         continue;
       }
 
+      attempted = true;
       // Fetch all calendars from server
       const serverCalendars = await client.fetchCalendars();
 
@@ -1401,6 +1414,7 @@ async function runSync({ createClient } = {}) {
           `Account ${account.id}: the server listed no calendars, but ${enabledCalendars.length} are selected. ` +
           `Skipping this run - assuming an incomplete answer rather than a deleted account.`
         );
+        problems.push('The server listed no calendars, so this run was skipped.');
         continue;
       }
 
@@ -1462,6 +1476,7 @@ async function runSync({ createClient } = {}) {
 
         if (!serverCal) {
           log.warn(`Calendar ${selCal.calendar_url} not found on server, disabling.`);
+          problems.push(`Calendar "${selCal.calendar_name}" was not found on the server and has been switched off.`);
           db.get().prepare(`
             UPDATE caldav_calendar_selection SET enabled = 0
             WHERE account_id = ? AND calendar_url = ?
@@ -1478,6 +1493,7 @@ async function runSync({ createClient } = {}) {
         // Termine dieses Kalenders in Ruhe lässt.
         if (!supportsComponent(serverCal, 'VEVENT')) {
           log.warn(`Calendar ${selCal.calendar_name} does not accept events, disabling.`);
+          problems.push(`Calendar "${selCal.calendar_name}" does not accept events and has been switched off.`);
           db.get().prepare(`
             UPDATE caldav_calendar_selection SET enabled = 0
             WHERE account_id = ? AND calendar_url = ?
@@ -1497,6 +1513,7 @@ async function runSync({ createClient } = {}) {
           calObjects = await client.fetchCalendarObjects({ calendar: serverCal });
         } catch (err) {
           log.error(`Failed to fetch calendar objects from ${selCal.calendar_name}:`, err.message);
+          problems.push(`Calendar "${selCal.calendar_name}" could not be read: ${err instanceof Error ? err.message : String(err)}`);
           fetchedEveryCalendar = false;
           continue;
         }
@@ -1844,7 +1861,15 @@ async function runSync({ createClient } = {}) {
 
     } catch (err) {
       log.error(`Sync failed for account ${account.id}:`, err.message);
+      problems.push(`The sync failed: ${err instanceof Error ? err.message : String(err)}`);
       // Continue with next account (don't abort entire sync)
+    } finally {
+      // Der Bericht des Laufs, wie bei Google und Apple (#820): Erfolg loescht eine
+      // stehende Meldung aktiv, sonst bliebe ein behobener Fehler stehen. Ein Konto,
+      // das waehrend des Laufs geloescht wurde, bekommt keinen Bericht mehr.
+      if (attempted && getAccountById(account.id)) {
+        recordSyncOutcome(db.get(), `caldav_${account.id}`, problems.length ? problems.join(' ') : null);
+      }
     }
   }
 
@@ -1962,6 +1987,8 @@ function getStatus() {
       username: acc.username,
       lastSync: acc.last_sync,
       enabledCalendars: calendarCount,
+      // Was der letzte Lauf abgeschaltet oder nicht gelesen hat (null: sauber).
+      ...readSyncOutcome(db.get(), `caldav_${acc.id}`),
     };
   });
 
