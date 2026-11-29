@@ -33,7 +33,7 @@ import { vtimezoneFor } from '../utils/vtimezone.js';
 import { householdTimeZone } from '../utils/timezone.js';
 import {
   createCalDAVClient, supportsComponent, createUploadGate, withAccountOrigin,
-  writableColumn, writableFromColumn, acceptsNewEntries,
+  writableColumn, writableFromColumn, acceptsNewEntries, sameCalendarLocation, canonicalCalendarUrl,
 } from '../utils/caldav-client.js';
 import { sqlLooksLikeOwnEventUid } from '../utils/own-uid.js';
 import { sameCredentialOrigin } from '../utils/credential-origin.js';
@@ -405,6 +405,133 @@ function accountExists(accountId) {
  */
 function eventCalendars(calendars) {
   return (calendars || []).filter(cal => supportsComponent(cal, 'VEVENT'));
+}
+
+/**
+ * Die Kalenderliste des Servers, mit den Adressen so, wie das KONTO sie fuehrt:
+ * nennt der Server dieselbe Maschine mit anderem Schema (Nextcloud hinter einem
+ * Reverse-Proxy: `http://` statt `https://`), gilt das Schema des Kontos. Sonst
+ * haengt jede gespeicherte Adresse - Auswahl, Termine, Loeschauftraege - an der
+ * Konfiguration des Proxys.
+ *
+ * @param {any[]} calendars  aus `fetchCalendars()`
+ * @param {string} accountUrl  `caldav_url` des Kontos
+ * @returns {any} wie `fetchCalendars()` selbst: die Kalender des Servers sind hier nicht typisiert
+ */
+function canonicalCalendars(calendars, accountUrl) {
+  return (calendars || []).map((cal) => ({ ...cal, url: canonicalCalendarUrl(cal.url, accountUrl) }));
+}
+
+/**
+ * Stellt alles, was auf die Adresse eines Kalenders dieses Kontos zeigt, unter
+ * die neue Adresse: den Schluessel des Kalenders (`external_calendars` - er
+ * traegt Farbe und Standard-Personen), das Upload-Ziel und den wartenden Umzug
+ * der lokalen Termine, die wartenden Loeschauftraege und die Notizen der
+ * Uploads. Die Auswahl selbst behandelt der Aufrufer. Im Aufruf der
+ * Transaktion des Aufrufers.
+ *
+ * Ein Schluessel, den schon ein anderer Kalender traegt, oder den ein zweites
+ * Konto unter derselben Adresse fuehrt, wird nicht umgeschrieben: die Zeile
+ * bleibt, wie sie ist, und der Sync legt die neue an wie bisher.
+ *
+ * @param {any} database
+ * @param {number} accountId
+ * @param {string} from
+ * @param {string} to
+ */
+function rekeyCalendarReferences(database, accountId, from, to) {
+  if (from === to) return;
+  const sharedWithAnotherAccount = database.prepare(
+    'SELECT 1 FROM caldav_calendar_selection WHERE account_id != ? AND calendar_url = ?'
+  ).get(accountId, from);
+  const keyTaken = database.prepare(
+    "SELECT 1 FROM external_calendars WHERE source = 'caldav' AND external_id = ?"
+  ).get(to);
+  if (!sharedWithAnotherAccount && !keyTaken) {
+    database.prepare("UPDATE external_calendars SET external_id = ? WHERE source = 'caldav' AND external_id = ?")
+      .run(to, from);
+  }
+  database.prepare(`
+    UPDATE calendar_events SET target_caldav_calendar_url = ?
+    WHERE target_caldav_account_id = ? AND target_caldav_calendar_url = ?
+  `).run(to, accountId, from);
+  database.prepare(`
+    UPDATE calendar_events SET outbound_move_to = ?
+    WHERE caldav_account_id = ? AND outbound_move_to = ?
+  `).run(to, accountId, from);
+  // Objekt-Adressen liegen unter der Collection: nur der Anfang wird ersetzt.
+  const rebase = (/** @type {string} */ column) =>
+    `CASE WHEN substr(${column}, 1, length(?)) = ? THEN ? || substr(${column}, length(?) + 1) ELSE ${column} END`;
+  database.prepare(`
+    UPDATE calendar_pending_deletions
+    SET calendar_external_id = ?, object_url = ${rebase('object_url')}
+    WHERE source = 'caldav' AND caldav_account_id = ? AND calendar_external_id = ?
+  `).run(to, from, from, to, from, accountId, from);
+  database.prepare(`
+    UPDATE caldav_upload_attempts
+    SET collection_url = ?, object_url = ${rebase('object_url')}
+    WHERE source = 'caldav' AND account_id = ? AND collection_url = ?
+  `).run(to, from, from, to, from, accountId, from);
+}
+
+/**
+ * Die Wahl, die ein Kalender der Auswahl vor der Auffrischung hatte: unter seiner
+ * Adresse, sonst unter einer gespeicherten, die der Server nicht mehr nennt und
+ * die nur im Schema abweicht (Nextcloud hinter einem Proxy: `http://` statt
+ * `https://`). Im zweiten Fall zieht alles, was auf die alte Adresse zeigt, mit.
+ *
+ * @param {any} database
+ * @param {number} accountId
+ * @param {Map<string, boolean>} previous  gespeicherte Adresse -> eingeschaltet
+ * @param {Set<string>} listedUrls  Adressen, die der Server jetzt nennt
+ * @param {string} url  die Adresse des Kalenders jetzt
+ * @returns {boolean | undefined} undefined: ein neu gemeldeter Kalender
+ */
+function previousChoice(database, accountId, previous, listedUrls, url) {
+  if (previous.has(url)) return previous.get(url);
+  const old = [...previous.keys()].find((stored) => !listedUrls.has(stored) && sameCalendarLocation(stored, url));
+  if (old === undefined) return undefined;
+  rekeyCalendarReferences(database, accountId, old, url);
+  return previous.get(old);
+}
+
+/**
+ * Eine gespeicherte Kalender-Adresse, die der Server unter derselben Adresse nur
+ * mit anderem Schema nennt, wird auf die Adresse des Servers umgestellt - samt
+ * allem, was auf sie zeigt - statt als "nicht auf dem Server" abgeschaltet.
+ * Gleicher Host, Port und Pfad, genau EIN Kandidat, und die neue Schreibweise
+ * steht in diesem Konto noch nicht in der Auswahl; sonst bleibt alles, wie es
+ * ist. Aufgerufen vor allem, was die Auflistung auswertet.
+ *
+ * @param {number} accountId
+ * @param {any[]} serverCalendars  schon in der Schreibweise des Kontos
+ * @param {Array<{calendar_url: string}>} selectedRows  eingeschaltete Zeilen dieses Laufs; werden angepasst
+ * @returns {number} Anzahl geheilter Adressen
+ */
+function healStoredCalendarUrls(accountId, serverCalendars, selectedRows) {
+  if (!serverCalendars.length) return 0;
+  const database = db.get();
+  const stored = database.prepare('SELECT calendar_url FROM caldav_calendar_selection WHERE account_id = ?')
+    .all(accountId).map((/** @type {{ calendar_url: string }} */ row) => row.calendar_url);
+  const listed = new Set(serverCalendars.map((/** @type {{ url: string }} */ cal) => cal.url));
+  let healed = 0;
+  for (const from of stored) {
+    if (listed.has(from)) continue;
+    const candidates = serverCalendars.filter(
+      (/** @type {{ url: string }} */ cal) => !stored.includes(cal.url) && sameCalendarLocation(cal.url, from));
+    if (candidates.length !== 1) continue;
+    const to = candidates[0].url;
+    withTx(database, () => {
+      database.prepare('UPDATE caldav_calendar_selection SET calendar_url = ? WHERE account_id = ? AND calendar_url = ?')
+        .run(to, accountId, from);
+      rekeyCalendarReferences(database, accountId, from, to);
+    });
+    for (const row of selectedRows) if (row.calendar_url === from) row.calendar_url = to;
+    stored[stored.indexOf(from)] = to;
+    log.info(`Calendar ${from} is listed as ${to} by the server; stored address updated for account ${accountId}.`);
+    healed++;
+  }
+  return healed;
 }
 
 /**
@@ -821,12 +948,14 @@ async function getCalendars(accountId, { refresh = false, createClient, assertSt
     database.prepare('DELETE FROM caldav_calendar_selection WHERE account_id = ?').run(accountId);
 
     const stored = [];
-    for (const cal of eventCalendars(calendars)) {
+    const canonical = canonicalCalendars(calendars, account.caldav_url);
+    const listedUrls = new Set(eventCalendars(canonical).map((/** @type {{ url: string }} */ cal) => cal.url));
+    for (const cal of eventCalendars(canonical)) {
       const calColor = normalizeCalColor(cal.calendarColor) || '#4A90E2';
       const calName = calendarDisplayName(cal.displayName, 'Unnamed Calendar');
       // Bekannter Kalender behaelt seinen Stand, ein neu gemeldeter kommt
       // abgewaehlt - dieselbe Opt-in-Regel wie beim Anlegen des Kontos (#732).
-      const enabled = previous.get(cal.url) ?? false;
+      const enabled = previousChoice(database, accountId, previous, listedUrls, cal.url) ?? false;
 
       database.prepare(`
         INSERT INTO caldav_calendar_selection (account_id, calendar_url, calendar_name, calendar_color, enabled, writable)
@@ -1389,8 +1518,11 @@ async function runSync({ createClient } = {}) {
       }
 
       attempted = true;
-      // Fetch all calendars from server
-      const serverCalendars = await client.fetchCalendars();
+      // Fetch all calendars from server - mit den Adressen im Schema des Kontos
+      // (canonicalCalendars); eine gespeicherte Adresse, die nur im Schema
+      // abweicht, wird geheilt, bevor irgendetwas die Auflistung auswertet.
+      const serverCalendars = canonicalCalendars(await client.fetchCalendars(), account.caldav_url);
+      healStoredCalendarUrls(account.id, serverCalendars, enabledCalendars);
 
       // Ohne Auswahl ging es nur um die wartenden Aufträge. Eine leere
       // Auflistung sagt auch hier nichts.

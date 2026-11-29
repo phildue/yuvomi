@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   like a working one. The report now appears on the account card in Settings > Calendar sync and as `lastError` /
   `lastErrorAt` per account in `GET /calendar/caldav/status`, stays until a run that reads calendars finishes clean,
   and goes with the account.
+- **A calendar server that suddenly reports `http://` instead of `https://` no longer switches your CalDAV calendars
+  off.** Nextcloud answers the `.well-known/caldav` discovery with a redirect to `http://` when its `overwrite.cli.url`
+  is still `http://`, so every calendar address came back with another scheme than the one stored: each sync found
+  none of its calendars, switched them off one after the other and imported nothing, and "update calendars" stored
+  them as new and switched off. Yuvomi now keeps calendar addresses in the scheme of the account's server address,
+  matches a stored address that differs only by scheme (same host, port and path) instead of switching it off, moves
+  everything that points at it along (selection, the calendar's colour and default people, waiting uploads and
+  deletions), and "update calendars" keeps your choice. A different host, port or path is still treated as another
+  calendar.
 
 ## [2.96.0] - 2026-11-26
 
