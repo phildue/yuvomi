@@ -26,7 +26,11 @@ const MAX_SYNC_ERROR_LENGTH = 500;
 const errorKey = (provider) => `${provider}_last_error`;
 const errorAtKey = (provider) => `${provider}_last_error_at`;
 
-/** Die zwei Schluessel des Berichts eines Anbieters, fuer wen sie mit einem Konto ausraeumt. */
+/**
+ * Die zwei Schluessel des Berichts eines Anbieters, fuer wen sie mit einem Konto ausraeumt.
+ * @param {string} provider
+ * @returns {string[]}
+ */
 export const syncOutcomeKeys = (provider) => [errorKey(provider), errorAtKey(provider)];
 
 /**
