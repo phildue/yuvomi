@@ -5,7 +5,7 @@
  */
 
 import { createLogger } from '../logger.js';
-import { recordSyncOutcome, readSyncOutcome } from './sync-outcome.js';
+import { recordSyncOutcome, readSyncOutcome, syncOutcomeKeys } from './sync-outcome.js';
 const log = createLogger('CalDAV');
 
 import * as db from '../db.js';
@@ -503,14 +503,14 @@ function previousChoice(database, accountId, previous, listedUrls, url) {
  * steht in diesem Konto noch nicht in der Auswahl; sonst bleibt alles, wie es
  * ist. Aufgerufen vor allem, was die Auflistung auswertet.
  *
+ * @param {any} database
  * @param {number} accountId
  * @param {any[]} serverCalendars  schon in der Schreibweise des Kontos
  * @param {Array<{calendar_url: string}>} selectedRows  eingeschaltete Zeilen dieses Laufs; werden angepasst
  * @returns {number} Anzahl geheilter Adressen
  */
-function healStoredCalendarUrls(accountId, serverCalendars, selectedRows) {
+function healStoredCalendarUrls(database, accountId, serverCalendars, selectedRows) {
   if (!serverCalendars.length) return 0;
-  const database = db.get();
   const stored = database.prepare('SELECT calendar_url FROM caldav_calendar_selection WHERE account_id = ?')
     .all(accountId).map((/** @type {{ calendar_url: string }} */ row) => row.calendar_url);
   const listed = new Set(serverCalendars.map((/** @type {{ url: string }} */ cal) => cal.url));
@@ -650,7 +650,8 @@ async function addAccount(name, caldavUrl, username, password, { createClient, a
 }
 
 function listAccounts() {
-  const accounts = db.get().prepare(`
+  const database = db.get();
+  const accounts = database.prepare(`
     SELECT id, name, caldav_url, username, created_at, last_sync
     FROM caldav_accounts
     ORDER BY created_at DESC
@@ -668,7 +669,7 @@ function listAccounts() {
     // der Nutzer danach vermissen würde.
     eventCount: countAccountEvents(acc.id),
     // Was der letzte Lauf abgeschaltet oder nicht gelesen hat (null: sauber).
-    ...readSyncOutcome(db.get(), `caldav_${acc.id}`),
+    ...readSyncOutcome(database, `caldav_${acc.id}`),
   }));
 }
 
@@ -882,10 +883,9 @@ function deleteAccount(accountId, { deleteEvents = false } = {}) {
     const rows = detachAccountRows(accountId);
     db.get().prepare('DELETE FROM caldav_accounts WHERE id = ?').run(accountId);
     // Die Frist der Farb-Heilung (#1270) haengt an keinem Fremdschluessel.
-    db.get().prepare('DELETE FROM sync_config WHERE key IN (?, ?)')
-      .run(legacyColorHealKey(accountId), legacyColorSnapshotKey(accountId));
     // Ebenso der Bericht des letzten Laufs.
-    recordSyncOutcome(db.get(), `caldav_${accountId}`, null);
+    db.get().prepare('DELETE FROM sync_config WHERE key IN (?, ?, ?, ?)')
+      .run(legacyColorHealKey(accountId), legacyColorSnapshotKey(accountId), ...syncOutcomeKeys(`caldav_${accountId}`));
     return { detached: rows, removed: cleared };
   });
 
@@ -1522,7 +1522,7 @@ async function runSync({ createClient } = {}) {
       // (canonicalCalendars); eine gespeicherte Adresse, die nur im Schema
       // abweicht, wird geheilt, bevor irgendetwas die Auflistung auswertet.
       const serverCalendars = canonicalCalendars(await client.fetchCalendars(), account.caldav_url);
-      healStoredCalendarUrls(account.id, serverCalendars, enabledCalendars);
+      healStoredCalendarUrls(conn, account.id, serverCalendars, enabledCalendars);
 
       // Ohne Auswahl ging es nur um die wartenden Aufträge. Eine leere
       // Auflistung sagt auch hier nichts.
@@ -2000,7 +2000,7 @@ async function runSync({ createClient } = {}) {
       // stehende Meldung aktiv, sonst bliebe ein behobener Fehler stehen. Ein Konto,
       // das waehrend des Laufs geloescht wurde, bekommt keinen Bericht mehr.
       if (attempted && getAccountById(account.id)) {
-        recordSyncOutcome(db.get(), `caldav_${account.id}`, problems.length ? problems.join(' ') : null);
+        recordSyncOutcome(conn, `caldav_${account.id}`, problems.length ? problems.join(' ') : null);
       }
     }
   }
@@ -2105,10 +2105,11 @@ async function flushUploads(client, account, stop) {
 }
 
 function getStatus() {
+  const database = db.get();
   const accounts = getAllAccounts();
 
   const accountStatus = accounts.map(acc => {
-    const calendarCount = db.get().prepare(
+    const calendarCount = database.prepare(
       'SELECT COUNT(*) as count FROM caldav_calendar_selection WHERE account_id = ? AND enabled = 1'
     ).get(acc.id).count;
 
@@ -2120,11 +2121,11 @@ function getStatus() {
       lastSync: acc.last_sync,
       enabledCalendars: calendarCount,
       // Was der letzte Lauf abgeschaltet oder nicht gelesen hat (null: sauber).
-      ...readSyncOutcome(db.get(), `caldav_${acc.id}`),
+      ...readSyncOutcome(database, `caldav_${acc.id}`),
     };
   });
 
-  const totalCalendars = db.get().prepare(
+  const totalCalendars = database.prepare(
     'SELECT COUNT(*) as count FROM caldav_calendar_selection WHERE enabled = 1'
   ).get().count;
 
