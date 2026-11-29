@@ -27,6 +27,13 @@ const errorKey = (provider) => `${provider}_last_error`;
 const errorAtKey = (provider) => `${provider}_last_error_at`;
 
 /**
+ * Die zwei Schluessel des Berichts eines Anbieters, fuer wen sie mit einem Konto ausraeumt.
+ * @param {string} provider
+ * @returns {string[]}
+ */
+export const syncOutcomeKeys = (provider) => [errorKey(provider), errorAtKey(provider)];
+
+/**
  * Hält fest, wie ein Lauf ausgegangen ist.
  *
  * ERFOLG MUSS AKTIV LÖSCHEN: „kein Eintrag" heißt „zuletzt lief alles durch".

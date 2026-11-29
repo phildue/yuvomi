@@ -517,6 +517,8 @@ function renderCalDAVAccount(container, account, calendars, refresh, user) {
   // Zähler lebt im Aufklapp-Label; die URL ist Nachschlage-Information, ans Ende.
   const details = [lastSyncDetail(account.lastSync)];
   if (account.caldavUrl) details.push(account.caldavUrl);
+  // Was der letzte Lauf abgeschaltet oder nicht gelesen hat, wie bei Outlook.
+  if (account.lastError) details.push(account.lastError);
 
   const syncBtn = document.createElement('button');
   syncBtn.type = 'button';

@@ -636,6 +636,54 @@ export function sameObjectAddress(a, b) {
   return left !== null && left === key(b);
 }
 
+/**
+ * Dieselbe Kalender-Collection, nur mit anderem Schema? Verglichen werden Host
+ * (ohne Gross-/Kleinschreibung), Port und Pfad (dekodiert, ohne Schlussstrich);
+ * das Schema zaehlt nicht. Der Fall: ein Nextcloud hinter einem Reverse-Proxy
+ * nennt seine Kalender ploetzlich mit `http://` statt `https://` - der Kalender
+ * ist derselbe, und ein Stringvergleich schaltete ihn ab. Ein anderer Host, ein
+ * anderer Port oder ein anderer Pfad ist ein anderer Kalender.
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+export function sameCalendarLocation(a, b) {
+  const key = (/** @type {string} */ url) => {
+    try {
+      const parsed = new URL(String(url).trim());
+      let path = parsed.pathname;
+      try { path = decodeURIComponent(path); } catch { /* bleibt roh */ }
+      return `${parsed.hostname.toLowerCase()}:${parsed.port}${path.replace(/\/+$/, '')}`;
+    } catch { return null; }
+  };
+  const left = key(a);
+  return left !== null && left === key(b);
+}
+
+/**
+ * Die Adresse, unter der das Konto einen Kalender fuehrt: nennt der Server
+ * dieselbe Maschine (Host und Port) mit einem anderen Schema als dem, auf das
+ * das Konto eingestellt ist, gilt das Schema des Kontos. Das Konto ist, was
+ * der Nutzer eingestellt hat; was der Server ankuendigt, haengt an seiner
+ * Konfiguration hinter dem Proxy. Der Rest der Adresse bleibt buchstaeblich.
+ *
+ * @param {string} url  Adresse aus der Kalenderliste des Servers
+ * @param {string} accountUrl  `caldav_url` des Kontos
+ * @returns {string}
+ */
+export function canonicalCalendarUrl(url, accountUrl) {
+  try {
+    const live = new URL(String(url));
+    const account = new URL(String(accountUrl));
+    if (live.protocol === account.protocol) return String(url);
+    if (live.hostname.toLowerCase() !== account.hostname.toLowerCase() || live.port !== account.port) return String(url);
+    return String(url).replace(/^[a-z][a-z0-9+.-]*:/i, account.protocol);
+  } catch {
+    return String(url);
+  }
+}
+
 /** Statuscodes, mit denen ein Server sagt: an dieser Adresse liegt nichts. */
 const ABSENT_STATUS = new Set([404, 410]);
 
